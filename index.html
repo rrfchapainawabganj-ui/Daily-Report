@@ -977,22 +977,30 @@ function preview(){
     const initialVal=c.textContent.trim();
     c.dataset.orig=initialVal;
 
-    // Save immediately on every keystroke/input so clicking "Done Editing" NEVER loses data!
-    c.oninput=()=>{
-      saveCellValue(a, c.textContent, c.dataset.orig);
+    // Save on input & blur WITHOUT wiping out active table DOM mid-edit (prevents sticky/focus glitches)
+    const syncEditInPlace = () => {
+      const tx = String(c.textContent ?? "").trim();
+      const orig = String(c.dataset.orig ?? "").trim();
+      if(tx === orig) return;
+      const cl = tx.replace(/,/g, "");
+      const num = cl !== "" && !isNaN(cl);
+      const all = ovAll();
+      const d = $("dt").value;
+      all[d] = all[d] || {};
+      all[d][cur] = all[d][cur] || {};
+      all[d][cur][a] = num ? +cl : tx;
+      ls("rrf-ov", all);
+      c.dataset.orig = tx;
+      c.classList.add("ov");
     };
-    c.onkeydown=e=>{
-      if(e.key==="Enter"){e.preventDefault();c.blur()}
+    c.oninput = () => {
+      syncEditInPlace();
     };
-    c.onblur=()=>{
-      const changed=saveCellValue(a, c.textContent, c.dataset.orig);
-      if(changed && EDIT){
-        setTimeout(()=>{
-          const f=document.activeElement&&document.activeElement.id;
-          preview();
-          if(f&&$(f))$(f).focus();
-        },0);
-      }
+    c.onkeydown = e => {
+      if(e.key === "Enter"){ e.preventDefault(); c.blur(); }
+    };
+    c.onblur = () => {
+      syncEditInPlace();
     };
   });
   document.querySelectorAll(".tabs button[data-s]").forEach(b=>b.classList.toggle("on",b.dataset.s===cur));
