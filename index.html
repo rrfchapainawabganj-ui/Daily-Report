@@ -274,7 +274,7 @@ table.entry-tbl tr.tot-row td{
 #pv td.editable-cell{cursor:text;background:rgba(3,105,161,.04)}
 #pv td.editable-cell:hover{background:var(--ac-soft) !important}
 #pv td.editable-cell:focus{outline:2px solid var(--ac);background:var(--card) !important}
-#pv td.ov{background:rgba(250,204,21,.28) !important;font-weight:700}
+#pv td.edc{background:rgba(250,204,21,.28) !important;font-weight:700}
 
 /* Upload Box in Settings */
 .upload-box{
@@ -801,6 +801,7 @@ async function styled(s,wb,tp){
   if(z.file("xl/workbook.xml")){
     let wbXml = await z.file("xl/workbook.xml").async("string");
     wbXml = wbXml.replace(/<definedNames>[\s\S]*?<\/definedNames>/g, "");
+    wbXml = /<calcPr\b/.test(wbXml) ? wbXml.replace(/<calcPr\b([^>]*?)\/?>/, (m,x)=>'<calcPr'+x.replace(/\s*fullCalcOnLoad="[^"]*"/,"").replace(/\/$/,"")+' fullCalcOnLoad="1"/>') : wbXml.replace(/(<\/sheets>)/,'$1<calcPr fullCalcOnLoad="1"/>');
     if(activeTplName){
       const escName = s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
       wbXml = wbXml.replace(/<sheet\b[^>]*\/>|<sheet\b[^>]*>[\s\S]*?<\/sheet>/g, m =>
@@ -967,7 +968,7 @@ function preview(){
   const O=ovGet(cur);
   $("pv").querySelectorAll("td[id]").forEach(c=>{
     const a=c.id.replace(/^sjs-/,"");
-    if(a in O)c.classList.add("ov");
+    if(a in O)c.classList.add("edc");
     if(!EDIT)return;
     // Do not make tilted header wrapper divs editable
     if(c.classList.contains("tilted"))return;
@@ -991,7 +992,7 @@ function preview(){
       all[d][cur][a] = num ? +cl : tx;
       ls("rrf-ov", all);
       c.dataset.orig = tx;
-      c.classList.add("ov");
+      c.classList.add("edc");
     };
     c.oninput = () => {
       syncEditInPlace();
