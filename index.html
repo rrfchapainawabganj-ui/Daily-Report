@@ -866,6 +866,35 @@ function cloneRowCells_(ws, srcRow, dstRow){
   }
 }
 
+
+/* Resolve every cross-sheet formula (and formula text stored as a string) with the LIVE data:
+   'Sheet 1'!X -> today's entries, 'Upto Previous Day'!X -> current base, other refs -> sheet values */
+function liveResolveAll_(wb){
+  const live=(sh,addr)=>{
+    const m=String(addr).match(/^([A-Z]+)(\d+)$/);if(!m)return 0;const col=m[1],row=+m[2];
+    if(sh==="Sheet 1"){const t=today&&today[row-3];if(!t)return 0;return +({C:t[2],D:t[3],F:t[4],G:t[0],H:t[1]})[col]||0}
+    if(sh==="Upto Previous Day"){const b=base[row-4];if(!b)return 0;const i="BCDEF".indexOf(col);return i>=0?(+b[i]||0):0}
+    const c=wb.Sheets[sh]&&wb.Sheets[sh][addr];return c&&c.v!==undefined?(Number(String(c.v).replace(/,/g,""))||0):0};
+  const evalF=(f,cur)=>{
+    let e=String(f).replace(/^=/,"");
+    e=e.replace(/SUM\(\s*(?:'([^']+)'!)?\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)\s*\)/gi,(_,sh,c1,r1,c2,r2)=>{let s=0;
+      for(let r=+r1;r<=+r2;r++)for(let c=XLSX.utils.decode_col(c1);c<=XLSX.utils.decode_col(c2);c++)s+=live(sh||cur,XLSX.utils.encode_col(c)+r);return "("+s+")"});
+    e=e.replace(/(?:'([^']+)'|([A-Za-z_][A-Za-z0-9_]*))!\$?([A-Z]+)\$?(\d+)/g,(_,s1,s2,c,r)=>"("+live(s1||s2,c+r)+")");
+    e=e.replace(/\$?\b([A-Z]{1,3})\$?(\d+)\b/g,(_,c,r)=>"("+live(cur,c+r)+")");
+    if(!/^[0-9+\-*\/().\s]+$/.test(e))return null;
+    try{const v=Function('"use strict";return ('+e+')')();return Number.isFinite(v)?v:0}catch(x){return null}};
+  for(const sn of ["Daily Information","Monitoring Report","Instalment"]){
+    const ws=wb.Sheets[sn];if(!ws)continue;
+    for(const a of Object.keys(ws)){
+      if(a[0]==="!")continue;const c=ws[a];if(!c)continue;
+      const isTxt=c.t==="s"&&typeof c.v==="string"&&c.v.startsWith("=");
+      const isX=c.f&&/!/.test(c.f);
+      if(!isTxt&&!isX)continue;
+      const r=evalF(isTxt?c.v:c.f,sn);
+      c.t="n";c.v=r===null?0:r;delete c.f;delete c.w}
+  }
+}
+
 function build(){
   const wb=XLSX.read(activeTplB64,{type:"base64",cellStyles:true});
   const DI=wb.Sheets["Daily Information"],MR=wb.Sheets["Monitoring Report"],IN=wb.Sheets["Instalment"];
@@ -904,6 +933,7 @@ function build(){
   const TD=today||BR.map(()=>[0,0,0,0,0]);
   const D=$("dt").value||new Date().toISOString().slice(0,10),DY=+D.slice(8,10);
   MR["W3"]={t:"s",v:"Reporting Date : "+D.split("-").reverse().join("-")};
+  liveResolveAll_(wb);
   BR.forEach((_,k)=>{
     MR["B"+(7+k)]={t:"s",v:NM[k]};
     const[gn,gt,su,ad,ds]=TD[k],b=base[k]||[0,0,0,0,0,0,0,0],d=10+k,m=7+k,i=8+k;
@@ -926,6 +956,31 @@ function build(){
   "DEFGHIJKLMNORSTUVWXY".split("").forEach(c=>{sv(MR,c+mrTot,sum(MR,c,7,mrTot-1))});
   sv(MR,"Q"+mrTot,sum(MR,"E",7,mrTot-1)?sum(MR,"K",7,mrTot-1)/sum(MR,"E",7,mrTot-1):0);
   "CDEFGHIJKLMNOPQRSTUVWX".split("").forEach(c=>{sv(IN,c+inTot,sum(IN,c,8,inTot-1))});
+  // Resolve formula text accidentally stored as a string in source templates.
+  // In particular: ='Upto Previous Day'!C6+'Sheet 1'!G5 (used by Monitoring/Instalment).
+  const resolveTemplateFormula_ = (formula) => {
+    if (typeof formula !== "string" || !/^=/.test(formula)) return null;
+    const expr = formula.slice(1).replace(/'([^']+)'!([A-Z]+\d+)/g, (_, sh, addr) => {
+      const c = wb.Sheets[sh] && wb.Sheets[sh][addr];
+      const v = c && c.v !== undefined ? Number(String(c.v).replace(/,/g, "")) : 0;
+      return String(Number.isFinite(v) ? v : 0);
+    });
+    if (!/^[0-9+\s]+$/.test(expr)) return null;
+    const parts = expr.split("+").map(x => Number(x.trim()));
+    if (!parts.length || parts.some(x => !Number.isFinite(x))) return null;
+    return parts.reduce((a, b) => a + b, 0);
+  };
+  for (const shName of ["Daily Information", "Monitoring Report", "Instalment"]) {
+    const sh = wb.Sheets[shName]; if (!sh) continue;
+    for (const addr of Object.keys(sh)) {
+      if (addr[0] === "!") continue;
+      const cell = sh[addr];
+      if (cell && cell.t === "s" && typeof cell.v === "string" && cell.v.startsWith("=")) {
+        const result = resolveTemplateFormula_(cell.v);
+        if (result !== null) { cell.t = "n"; cell.v = result; delete cell.f; }
+      }
+    }
+  }
   applyOv(wb);
   return wb;
 }
@@ -1001,6 +1056,23 @@ function updateXmlCellKeepFormat_(xml, addr, val, isNum){
 }
 
 // Styled Excel Export: keeps 100% of original template formatting while supporting dynamic branches!
+
+/* Locate a sheet's XML part by sheet name. Reads attributes independently, so it works whatever order
+   the tool that saved the workbook (Excel, Google Sheets, openpyxl...) wrote them in. */
+function findSheetPart_(wbXml, relsXml, name){
+  const attr=(tag,k)=>{const m=tag.match(new RegExp('(?:^|\\s)'+k+'="([^"]*)"'));return m?m[1]:null};
+  const unesc=t=>t.replace(/&apos;/g,"'").replace(/&quot;/g,'"').replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&amp;/g,"&");
+  let rId=null;
+  for(const m of wbXml.matchAll(/<sheet\b[^>]*>/g)){
+    if(unesc(attr(m[0],"name")||"")===name){rId=attr(m[0],"r:id");break}
+  }
+  if(!rId)return null;
+  for(const m of relsXml.matchAll(/<Relationship\b[^>]*>/g)){
+    if(attr(m[0],"Id")===rId){const t=attr(m[0],"Target");return t?"xl/"+t.replace(/^\/?(xl\/)?/,""):null}
+  }
+  return null;
+}
+
 async function styled(s,wb,tp){
   const act=document.activeElement;
   if(act && act.id && act.id.startsWith("sjs-") && act.dataset){
@@ -1019,10 +1091,8 @@ async function styled(s,wb,tp){
     z = await JSZip.loadAsync(activeTplB64, {base64:true});
     const wbXml = await z.file("xl/workbook.xml").async("string");
     const relsXml = await z.file("xl/_rels/workbook.xml.rels").async("string");
-    const sMatch = wbXml.match(new RegExp('<sheet[^>]*name="'+s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+'"[^>]*r:id="([^"]+)"'));
-    const rId = sMatch ? sMatch[1] : null;
-    const rMatch = rId ? relsXml.match(new RegExp('Id="'+rId+'"[^>]*Target="([^"]+)"')) : null;
-    p = rMatch ? ("xl/" + rMatch[1].replace(/^\/?xl\//,"")) : "xl/worksheets/sheet1.xml";
+    p = findSheetPart_(wbXml, relsXml, s);
+    if(!p) throw new Error("Sheet '"+s+"' not found in the Mother workbook");
   }else{
     z = await JSZip.loadAsync(XT[s], {base64:true});
     p = "xl/worksheets/sheet1.xml";
@@ -1837,7 +1907,14 @@ $("dt").onchange=preview;render();preview();
   $("lgErr").textContent=t;
   const c=document.querySelector(".lg-card");c.classList.remove("shake");void c.offsetWidth;c.classList.add("shake");
  }
- let lgBusy=false;
+ let lgBusy=false, loginUiPrepared=false;
+ // Prepare the report preview in the background while the user enters the password.
+ // Authenticated server synchronization still starts only after successful sign-in.
+ $("lgPw").addEventListener("input",()=>{
+  if(loginUiPrepared) return;
+  loginUiPrepared=true;
+  try { render(); preview(); } catch(e) { loginUiPrepared=false; }
+ });
  $("lgForm").onsubmit=async ev=>{
   ev.preventDefault();if(lgBusy)return;
   const u=$("lgUser").value.trim(),pw=$("lgPw").value;
