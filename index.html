@@ -595,6 +595,7 @@ select.full{width:100%}
 .lg-card.shake{animation:lgShake .35s}
 @keyframes lgShake{20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
 @media (max-width:760px){.user-chip .un{display:none}}
+#mt input{width:118px;text-align:right}
 </style>
 </head>
 <body>
@@ -730,6 +731,7 @@ select.full{width:100%}
     </div>
   </div>
 
+  <div style="margin:12px 0 2px"><button id="bMother" class="btn o sm" type="button">Edit Mother Data (Up-to values)</button></div>
   <label>Auto Sync Interval</label>
   <select id="syncSel" class="full"><option value="5">Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="30">Every 30 seconds</option><option value="60">Every 60 seconds</option></select>
   <label>Mail Recipients</label><input id="to" class="full">
@@ -737,6 +739,15 @@ select.full{width:100%}
   <div class="row">
     <button id="xSet" class="btn o" type="button">Cancel</button>
     <button id="sSet" class="btn" type="button">Save Settings</button>
+  </div>
+</div></div>
+<div class="ov" id="ovMother" hidden><div class="c" style="width:min(1250px,100%)">
+  <div class="c-head"><h3>Mother Data – Up-to values (before today)</h3></div>
+  <div class="w"><table id="mt" class="entry-tbl"></table></div>
+  <div class="row">
+    <button id="mReset" class="btn o" type="button">Reset to Mother workbook values</button>
+    <button id="mCancel" class="btn o" type="button">Cancel</button>
+    <button id="mSave" class="btn" type="button">Save</button>
   </div>
 </div></div>
 
@@ -896,6 +907,7 @@ function liveResolveAll_(wb){
 }
 
 function build(){
+  migrateLinked_();
   const wb=XLSX.read(activeTplB64,{type:"base64",cellStyles:true});
   const DI=wb.Sheets["Daily Information"],MR=wb.Sheets["Monitoring Report"],IN=wb.Sheets["Instalment"];
   const origN=getOrigBranchCount_();
@@ -1287,6 +1299,12 @@ function renderExcelGrid(container, ws, sheetName, allowEdit){
   });
 }
 
+/* Local base (up-to values) is the source of truth once edited: stamp it and push it to the server,
+   and never let an older server copy overwrite it during auto-sync. */
+function markBase(){ls("rrf-base-ts",new Date().toISOString());clearTimeout(window.__pushT);window.__pushT=setTimeout(pushBase,800)}
+async function pushBase(){try{await callGas({action:"save_state",base,hist:hist(),state:collectAllLocalState()})}catch(e){}}
+function shouldAdoptServerBase(d){const l=ls("rrf-base-ts");if(!l)return true;const s=String((d&&(d.updatedAt||d.baseUpdatedAt))||"");return !!s&&s>String(l)}
+
 function saveCellValue(addr, rawText, origText){
   if(!addr)return false;
   const tx=String(rawText??"").trim();
@@ -1296,6 +1314,25 @@ function saveCellValue(addr, rawText, origText){
   const num=cl!==""&&!isNaN(cl);
   const all=ovAll();
   const d=$("dt").value;
+  /* Up-to-date and Today cells are linked: editing one changes the source number (base / today),
+     so later entries keep adding on top instead of being frozen as a fixed override. */
+  if(num){
+    const mm=addr.match(/^([A-Z]+)(\d+)$/);
+    if(mm){
+      const col=mm[1],row=+mm[2],r0=cur==="Daily Information"?10:cur==="Monitoring Report"?7:8,k=row-r0;
+      const UP={"Daily Information":{Y:[0,0],E:[5,2],G:[6,3],K:[7,4]},"Monitoring Report":{J:[1,0],K:[2,1]},"Instalment":{P:[3,0],Q:[4,1]}};
+      const TD_={"Daily Information":{X:0,D:2,F:3,J:4},"Monitoring Report":{F:0,G:1,H:0,I:1}};
+      const up=(UP[cur]||{})[col],tdI=(TD_[cur]||{})[col];
+      if(k>=0&&k<BR.length&&(up||tdI!==undefined)){
+        if(!today)today=BR.map(()=>[0,0,0,0,0]);
+        if(up){base[k][up[0]]=+cl-(+today[k][up[1]]||0);ls("rrf-base-v1",base);markBase()}
+        else today[k][tdI]=+cl;
+        if(all[d]&&all[d][cur]&&addr in all[d][cur]){delete all[d][cur][addr];ls("rrf-ov",all)}
+        try{render()}catch(e){}
+        return true;
+      }
+    }
+  }
   all[d]=all[d]||{};
   all[d][cur]=all[d][cur]||{};
   all[d][cur][addr]=num?+cl:tx;
@@ -1303,7 +1340,26 @@ function saveCellValue(addr, rawText, origText){
   return true;
 }
 
+/* One-time conversion: yellow "fixed" edits made on Up-to cells before linking was added become real base values,
+   so they follow today's entries from now on. */
+function migrateLinked_(){
+  if(!today)return;
+  const UP={"Daily Information":{r0:10,c:{Y:[0,0],E:[5,2],G:[6,3],K:[7,4]}},"Monitoring Report":{r0:7,c:{J:[1,0],K:[2,1]}},"Instalment":{r0:8,c:{P:[3,0],Q:[4,1]}}};
+  const all=ovAll(),d=$("dt").value,day=all[d];if(!day)return;
+  let moved=false;
+  for(const sn in UP){const o=day[sn];if(!o)continue;
+    for(const addr of Object.keys(o)){
+      const m=addr.match(/^([A-Z]+)(\d+)$/),def=m&&UP[sn].c[m[1]];let v=o[addr];
+      if(typeof v==="string"&&v.trim()!==""&&!isNaN(v.replace(/,/g,"")))v=+v.replace(/,/g,"");
+      if(!def||typeof v!=="number")continue;
+      const k=+m[2]-UP[sn].r0;if(k<0||k>=BR.length||!today[k]||!base[k])continue;
+      base[k][def[0]]=v-(+today[k][def[1]]||0);delete o[addr];moved=true}
+    if(!Object.keys(o).length)delete day[sn]}
+  if(moved){ls("rrf-base-v1",base);ls("rrf-ov",all);markBase()}
+}
+
 function preview(){
+  migrateLinked_();
   const ws=build().Sheets[cur];
   renderExcelGrid($("pv"),ws,cur,EDIT);
 
@@ -1320,21 +1376,15 @@ function preview(){
     const initialVal=c.textContent.trim();
     c.dataset.orig=initialVal;
 
-    // Save on input & blur WITHOUT wiping out active table DOM mid-edit (prevents sticky/focus glitches)
+    // Save on input & blur WITHOUT wiping out active table DOM mid-edit (prevents sticky/focus glitches).
+    // saveCellValue links Up-to cells to the base and Today cells to today's entry, so later changes keep adding up.
     const syncEditInPlace = () => {
       const tx = String(c.textContent ?? "").trim();
       const orig = String(c.dataset.orig ?? "").trim();
       if(tx === orig) return;
-      const cl = tx.replace(/,/g, "");
-      const num = cl !== "" && !isNaN(cl);
-      const all = ovAll();
-      const d = $("dt").value;
-      all[d] = all[d] || {};
-      all[d][cur] = all[d][cur] || {};
-      all[d][cur][a] = num ? +cl : tx;
-      ls("rrf-ov", all);
+      if(!saveCellValue(a, tx, orig)) return;
       c.dataset.orig = tx;
-      c.classList.add("edc");
+      if(a in ovGet(cur)) c.classList.add("edc");
     };
     c.oninput = () => {
       syncEditInPlace();
@@ -1492,7 +1542,7 @@ window.loadSheet=async()=>{
   try{
     const data=await callGas({action:"load"});
     {const sig=JSON.stringify(data.rows||[]);if(window.__rrfSilent&&sig===window.__rrfSig){window.__rrfLast=Date.now();return}window.__rrfSig=sig}
-    if(data.base&&Array.isArray(data.base)&&data.base.length){
+    if(data.base&&Array.isArray(data.base)&&data.base.length&&shouldAdoptServerBase(data)){
       const D=defBase();
       const srvHasMrIn=data.base.some(r=>Array.isArray(r)&&(n(r[1])>0||n(r[2])>0||n(r[3])>0||n(r[4])>0));
       base=data.base.map((r,k)=>{
@@ -1866,6 +1916,8 @@ $("dt").onchange=preview;render();preview();
    const r=await callGas({action:"load_drive_state",folderId:"",fileName:"rrf_report_state.json"});
    const st=r&&r.state;if(!st||!st.updatedAt)return;
    if(st.updatedAt===window.__rrfOwn||st.updatedAt<=(window.__rrfSeen||""))return;
+   /* never let an older Drive snapshot overwrite edits made on this device after it was saved */
+   const lm=localStorage.getItem("rrf-localmod");if(lm&&String(st.updatedAt)<=lm)return;
    window.__rrfSeen=st.updatedAt;restoring=true;try{applyRestoredState(st)}finally{restoring=false}
   }catch(e){}
  }
@@ -1877,8 +1929,8 @@ $("dt").onchange=preview;render();preview();
   try{await backupToDrive(true);set("ok","Saved · "+stamp())}catch(e){set("err","Retry")}
  },1500)}
  const si=Storage.prototype.setItem,ri=Storage.prototype.removeItem,want=k=>!restoring&&/^rrf-(?!gas|drv|theme|live)/.test(k);
- Storage.prototype.setItem=function(k,v){si.call(this,k,v);if(want(k))schedule()};
- Storage.prototype.removeItem=function(k){ri.call(this,k);if(want(k))schedule()};
+ Storage.prototype.setItem=function(k,v){si.call(this,k,v);if(want(k)){si.call(this,"rrf-localmod",new Date().toISOString());schedule()}};
+ Storage.prototype.removeItem=function(k){ri.call(this,k);if(want(k)){si.call(this,"rrf-localmod",new Date().toISOString());schedule()}};
  const stopSync=()=>{clearInterval(timer);clearInterval(pullT);timer=pullT=null};
  const runTimers=()=>{clearInterval(timer);clearInterval(pullT);timer=setInterval(tick,interval()*1000);pullT=setInterval(pull,Math.max(20,interval()*3)*1000)};
  window.applySyncInterval=()=>{if(timer)runTimers()};
@@ -1935,6 +1987,17 @@ $("dt").onchange=preview;render();preview();
  /* ---- start ---- */
  const s0=sessGet();
  if(s0)enter(s0);else showLogin("");
+})();
+</script>
+<script>
+(function(){
+ const close=()=>{$("ovMother").hidden=true};
+ function open(){const t=$("mt");t.textContent="";const r0=t.insertRow();["Branch",...BF].forEach(x=>{const th=document.createElement("th");th.textContent=x;r0.appendChild(th)});
+  BR.forEach((b,k)=>{const r=t.insertRow();r.insertCell().textContent=b;(base[k]||[0,0,0,0,0,0,0,0]).forEach(v=>{const i=document.createElement("input");i.value=Math.round(v*100)/100;i.inputMode="decimal";r.insertCell().appendChild(i)})});
+  $("ovMother").hidden=false}
+ $("bMother").onclick=open;$("mCancel").onclick=close;
+ $("mReset").onclick=()=>{const D=defBase();[...$("mt").rows].slice(1).forEach((r,k)=>[...r.querySelectorAll("input")].forEach((i,j)=>{i.value=D[k]?D[k][j]:0}))};
+ $("mSave").onclick=()=>{base=[...$("mt").rows].slice(1).map(r=>[...r.querySelectorAll("input")].map(i=>n(i.value)));ls("rrf-base-v1",base);markBase();close();render();preview();showToast("Mother data saved")};
 })();
 </script>
 </body>
